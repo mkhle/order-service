@@ -1,5 +1,7 @@
-# Golden-path pipeline: test -> build -> push to ECR -> deploy to EKS with Helm.
-# Auth uses GitHub OIDC: no AWS keys are stored in the repo.
+# Golden-path pipeline (GitOps):
+#   test -> build image -> push to ECR -> record the image tag on the "deploy" branch.
+# Argo CD (inside EKS) watches the deploy branch and rolls it out. CI never talks
+# to the cluster, so the EKS API stays private. AWS auth uses GitHub OIDC: no keys.
 name: ci-cd
 
 on:
@@ -9,16 +11,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write   # needed for OIDC to AWS
   contents: read
 
 env:
   AWS_REGION: eu-west-1
-  AWS_ACCOUNT_ID: "323734095061"
-  CLUSTER: idp-lab
   CI_ROLE: arn:aws:iam::323734095061:role/idp-lab-github-ci
-  CHART: oci://323734095061.dkr.ecr.eu-west-1.amazonaws.com/idp-lab/charts/python-service
-  CHART_VERSION: 0.1.0
   ECR_REPO: 323734095061.dkr.ecr.eu-west-1.amazonaws.com/idp-lab/apps
 
 jobs:
@@ -31,11 +28,14 @@ jobs:
       - run: pip install -r app/requirements.txt pytest httpx
       - run: pytest -q
 
-  build-deploy:
+  build-release:
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    concurrency: deploy-${{ github.event.repository.name }}
+    concurrency: release-${{ github.event.repository.name }}
+    permissions:
+      id-token: write   # OIDC to AWS
+      contents: write   # push the deploy branch
     steps:
       - uses: actions/checkout@v4
 
@@ -47,24 +47,26 @@ jobs:
       - name: Build and push image
         id: image
         run: |
-          SERVICE="${{ github.event.repository.name }}"
-          TAG="${SERVICE}-${GITHUB_SHA::7}"
+          TAG="${{ github.event.repository.name }}-${GITHUB_SHA::7}"
           aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR_REPO%%/*}"
           docker build --build-arg APP_VERSION="$TAG" -t "$ECR_REPO:$TAG" .
           docker push "$ECR_REPO:$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: azure/setup-helm@v4
-
-      - name: Deploy with Helm (auto-rollback on failure)
+      - name: Release - record the image on the deploy branch (Argo CD syncs it)
+        env:
+          TAG: ${{ steps.image.outputs.tag }}
         run: |
-          NS=$(yq '.environment' deploy/values.yaml)
-          aws eks update-kubeconfig --name "$CLUSTER"
-          aws ecr get-login-password | helm registry login "${ECR_REPO%%/*}" --username AWS --password-stdin
-          helm upgrade --install "${{ github.event.repository.name }}" "$CHART" \
-            --version "$CHART_VERSION" -n "$NS" \
-            -f deploy/values.yaml \
-            --set image.repository="$ECR_REPO" \
-            --set image.tag="${{ steps.image.outputs.tag }}" \
-            --rollback-on-failure --wait --timeout 5m
-          kubectl -n "$NS" rollout status deploy/"${{ github.event.repository.name }}"
+          yq ".image.repository = \"$ECR_REPO\" | .image.tag = \"$TAG\"" deploy/values.yaml > /tmp/values.yaml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch -q origin deploy; then
+            git switch -q -C deploy origin/deploy
+          else
+            git switch -q --orphan deploy
+          fi
+          cp /tmp/values.yaml values.yaml
+          git add values.yaml
+          git commit -q -m "release $TAG" -m "from ${GITHUB_SHA}" || { echo "no change"; exit 0; }
+          git push -q origin deploy
+          echo "### Released \`$TAG\`. Argo CD will deploy it within ~1 minute." >> "$GITHUB_STEP_SUMMARY"
