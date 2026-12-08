@@ -1,0 +1,10 @@
+# Developer-tunable settings. Everything else comes from the platform chart.
+name: order-service
+environment: dev
+replicas: 2
+resources:
+  requests: {cpu: 50m, memory: 96Mi}
+  limits: {cpu: 250m, memory: 192Mi}
+image:
+  repository: 323734095061.dkr.ecr.eu-west-1.amazonaws.com/idp-lab/apps
+  tag: order-service-d034b97
