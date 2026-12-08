@@ -1,0 +1,17 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: order-service
+  description: Orders API
+  annotations:
+    github.com/project-slug: mkhle/order-service
+    backstage.io/kubernetes-id: order-service
+    backstage.io/kubernetes-namespace: dev
+  tags:
+    - python
+    - golden-path
+spec:
+  type: service
+  lifecycle: experimental
+  owner: group:default/payments-team
+  system: idp-lab
